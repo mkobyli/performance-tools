@@ -33,6 +33,52 @@ python benchmark-scripts/benchmark.py \
 	--target_device GPU.1
 ```
 
+## Stream density measurement window
+
+For each lane count and confirmation attempt, `stream_density.py` waits up
+to 300 seconds after Compose starts for a new, complete FPS sample from
+every generated stream. A CSV header or a previous attempt's samples do
+not count. Only then does the common `--init_duration` warmup begin.
+
+FPS and latency use fresh log offsets after warmup. The measurement lasts
+at least `--measurement_window_seconds` (default 100 seconds) and extends
+up to twice that duration to collect at least 100 samples per stream.
+For example, 145 seconds of startup and 10 seconds of warmup leave the
+full 100–200 seconds for measurement. Compare runs with identical settings.
+
+Interval records in `stream_density_latency_samples.jsonl` separate
+`startup_seconds` from measured `duration_seconds` and include per-log
+`sample_counts`. `startup_timeout` and `sample_timeout` are inconclusive:
+they still trigger the normal retry/step-down policy but do not establish
+a throughput limit. `below_target_fps` indicates a measured throughput miss.
+
+## Latency measurement windows
+
+The following scripts emit `SWEEPING-START` and `SWEEPING-STOP` with the
+measurement timestamps. Use those timestamps, not the time the summary
+is printed. Wrappers must not inject a second pair around the entire iteration.
+
+- Order Accuracy dine-in: allow 300 s for API readiness, discard one real
+  validation and wait `--init_duration` before the first measured batch.
+  Repeat full batches at the requested concurrency to reach `--min_requests`.
+  All requests must succeed. TPS uses elapsed time across the batches.
+- SAD (`swlp_stream_density.py`): wait up to 300 s for BA round trips from
+  all scenes, then warm up for `--init_duration`. Measure for
+  `--stabilise_duration`. Require a complete Scene Understanding Service VLM
+  latency pair, at least three BA round trips overall and coverage of every
+  ready scene. BA queue latency is diagnostic only. Retry incomplete windows
+  at the same density (three attempts at most, subject to `--max_iterations`).
+  A complete single-scene window establishes the throughput baseline in
+  samples per second. Expected counts are rounded to whole samples.
+- POI (`steady_state`, `all_cameras`): wait for a fresh alert from each
+  scaled camera under one deadline, stabilise, then collect for
+  `--measure_duration`. Exclude completions during subsequent report collection.
+- Smart Kiosk V2V: keep the discarded warmup and report only measured turns.
+  The markers use the same timestamps as the hardware measurement window.
+
+These changes affect the measurement protocol. Record the performance-tools
+revision with each run and do not pool results with earlier protocols.
+
 ## Stream Density Comparison Report
 
 Combine saved stream-density runs into one offline HTML report with embedded
