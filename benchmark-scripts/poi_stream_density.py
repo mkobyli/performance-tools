@@ -183,7 +183,14 @@ class StreamDensityBenchmark:
             
             # Wait for alert (tell POI to wait). Stream-density waits already
             # include the stabilisation sleep after the alert.
-            if self.config.single_run:
+            if steady_state and self.config.latency_scope == "all_cameras":
+                cameras = self._expected_cameras(num_scenes)
+                if len(cameras) != num_scenes:
+                    raise RuntimeError(f"Cannot identify all {num_scenes} scaled POI cameras")
+                self._wait_for_cameras(cameras, datetime.now(UTC))
+                got_alert = True
+                time.sleep(self.config.stabilise_duration)
+            elif self.config.single_run:
                 got_alert = self._call_alert_script(
                     new_component,
                     self.config.benchmark_duration,
@@ -202,18 +209,20 @@ class StreamDensityBenchmark:
             # Samples whose frame timestamp precedes this mark are start-up
             # samples; only later samples count toward a steady-state KPI.
             steady_start = datetime.now(UTC) if steady_state else None
+            print(f"SWEEPING-START: {(steady_start or iteration_start).astimezone().isoformat()}")
             if steady_state and got_alert and self.config.measure_duration > 0:
                 logger.info(
                     "Collecting steady-state samples for %ds", self.config.measure_duration
                 )
                 time.sleep(self.config.measure_duration)
+            measurement_end = datetime.now(UTC)
             
             # ================================================================
             # METRICS COLLECTION & LATENCY CALCULATION (IN PERFORMANCE TOOLS)
             # ================================================================
             
             # Read raw metrics files written by POI
-            raw_metrics = self._collect_raw_metrics(iteration_start, steady_start)
+            raw_metrics = self._collect_raw_metrics(iteration_start, steady_start, measurement_end)
             raw_dir = self._save_raw_evidence(iteration, raw_metrics)
 
             # Save alert thumbnails for this iteration (best-effort).
@@ -264,6 +273,7 @@ class StreamDensityBenchmark:
             
             # Store iteration
             self._print_iteration(metrics)
+            print(f"SWEEPING-STOP: {measurement_end.astimezone().isoformat()}")
             results["iterations"].append(asdict(metrics))
             
             # Track best iteration
@@ -311,7 +321,7 @@ class StreamDensityBenchmark:
     # ========================================================================
     
     def _collect_raw_metrics(
-        self, since: datetime, steady_start: Optional[datetime] = None
+        self, since: datetime, steady_start: Optional[datetime], end: datetime
     ) -> Dict[str, Any]:
         """
         Collect raw metrics from POI's metrics files and API.
@@ -326,27 +336,29 @@ class StreamDensityBenchmark:
         """
         since_ms = _to_epoch_ms(since)
         steady_ms = _to_epoch_ms(steady_start) if steady_start else None
+        end_ms = _to_epoch_ms(end)
         raw_metrics: Dict[str, Any] = {
             "window": {
                 "mode": self.config.latency_window,
                 "iteration_start_ms": since_ms,
                 "steady_start_ms": steady_ms,
+                "measurement_end_ms": end_ms,
                 "collected_at_ms": _to_epoch_ms(datetime.now(UTC)),
             },
         }
         
         # Read VLM metrics files (written by POI's alert_service.py)
-        raw_metrics['vlm'] = self._read_vlm_metrics_files(since_ms, steady_ms)
+        raw_metrics['vlm'] = self._read_vlm_metrics_files(since_ms, steady_ms, end_ms)
         
         # Read alerts API (provided by POI)
         alerts_payload = _fetch_alerts_api()
-        raw_metrics['alerts'] = _summarise_alerts(alerts_payload, since_ms, steady_ms)
+        raw_metrics['alerts'] = _summarise_alerts(alerts_payload, since_ms, steady_ms, end_ms)
         raw_metrics['_alerts_payload'] = alerts_payload
         
         return raw_metrics
     
     def _read_vlm_metrics_files(
-        self, since_ms: int, steady_ms: Optional[int] = None
+        self, since_ms: int, steady_ms: Optional[int] = None, end_ms: Optional[int] = None
     ) -> Dict[str, Any]:
         """
         Parse VLM application metrics files.
@@ -378,7 +390,7 @@ class StreamDensityBenchmark:
                         seen.add(key)
                         samples.append(sample)
 
-        result = _bucket_samples(samples, since_ms, steady_ms)
+        result = _bucket_samples(samples, since_ms, steady_ms, end_ms)
         result["files"] = files
         if not result["ids"]:
             logger.warning("No VLM metrics samples in this iteration's window")
@@ -556,6 +568,23 @@ class StreamDensityBenchmark:
             return result.stdout.strip()
         return None
     
+    def _wait_for_cameras(self, cameras: set, since: datetime) -> None:
+        """Require fresh alerts from all scaled cameras under a shared deadline."""
+        pending = cameras.copy()
+        since_ms = _to_epoch_ms(since)
+        timeout = (self.config.benchmark_duration if self.config.single_run
+                   else self.config.max_alert_wait)
+        deadline = time.monotonic() + timeout
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"POI startup timeout, missing cameras: {sorted(pending)}")
+            alerts = _summarise_alerts(_fetch_alerts_api(), since_ms, since_ms)
+            pending.difference_update(s["id"] for s in alerts["samples"]
+                                      if s["window"] == "measured" and s["latency_ms"] > 0)
+            if pending:
+                time.sleep(min(3, remaining))
+
     def _wait_for_alert_with_retry(
         self, component_name: Optional[str], iteration_start: datetime
     ) -> bool:
@@ -898,7 +927,8 @@ def _latency_stats(values: List[float]) -> Dict[str, Any]:
 
 
 def _bucket_samples(
-    samples: List[Dict[str, Any]], since_ms: int, steady_ms: Optional[int]
+    samples: List[Dict[str, Any]], since_ms: int, steady_ms: Optional[int],
+    end_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Split this iteration's samples into KPI-window and start-up buckets.
 
@@ -910,6 +940,8 @@ def _bucket_samples(
     startup: Dict[str, List[float]] = {}
     kept: List[Dict[str, Any]] = []
     for sample in samples:
+        if end_ms is not None and sample["end_ms"] >= end_ms:
+            continue
         if sample["end_ms"] < since_ms or sample["latency_ms"] < 0:
             continue
         is_startup = steady_ms is not None and sample["start_ms"] < steady_ms
@@ -945,7 +977,8 @@ def _fetch_alerts_api(url: str = ALERTS_API_URL, limit: int = ALERTS_API_LIMIT) 
 
 
 def _summarise_alerts(
-    alerts: Optional[list], since_ms: int, steady_ms: Optional[int]
+    alerts: Optional[list], since_ms: int, steady_ms: Optional[int],
+    end_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Alert counts and latency samples (dispatched_at - frame timestamp).
 
@@ -979,7 +1012,7 @@ def _summarise_alerts(
         samples.append({"id": camera_id, "start_ms": start, "end_ms": end,
                         "latency_ms": float(end - start)})
 
-    result = _bucket_samples(samples, since_ms, steady_ms)
+    result = _bucket_samples(samples, since_ms, steady_ms, end_ms)
     by_camera: Dict[str, int] = {}
     for sample in result["samples"]:
         by_camera[sample["id"]] = by_camera.get(sample["id"], 0) + 1
