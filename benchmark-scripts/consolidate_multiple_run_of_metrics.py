@@ -101,7 +101,7 @@ def get_vlm_application_latency(log_file_path):
 
 
 def get_vlm_application_latency_stream_density(results_dir, last_n_pairs=20,
-                                               since_ms=None):
+                                               since_ms=None, until_ms=None):
     """Extract per-application average latency from the most recent
     vlm_application_metrics file in *results_dir*, using only the last
     *last_n_pairs* completed start/end pairs that begin at or after
@@ -111,6 +111,7 @@ def get_vlm_application_latency_stream_density(results_dir, last_n_pairs=20,
         results_dir: Directory to search for vlm_application_metrics*.txt.
         last_n_pairs: Number of most-recent completed pairs to use per app.
         since_ms: If set, ignore events with timestamp_ms < since_ms.
+        until_ms: Exclusive upper bound on both events of a pair.
 
     Returns:
         dict mapping ``app_id`` → ``avg_latency_ms`` (float), or empty dict
@@ -146,6 +147,8 @@ def get_vlm_application_latency_stream_density(results_dir, last_n_pairs=20,
             if app_name and id_value and event in ("start", "end") and timestamp_ms:
                 ts = int(timestamp_ms)
                 if since_ms is not None and ts < since_ms:
+                    continue
+                if until_ms is not None and ts >= until_ms:
                     continue
                 timing_data[f"{app_name}_{id_value}"].append(
                     {"event": event, "timestamp_ms": ts}
