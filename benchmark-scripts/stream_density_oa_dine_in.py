@@ -699,7 +699,7 @@ class DineInStreamDensity:
                 with urllib.request.urlopen(req, timeout=min(5, remaining)) as resp:
                     if resp.status == 200:
                         return
-            except (urllib.error.URLError, TimeoutError) as error:
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
                 logger.info("API not ready: %s", error)
             time.sleep(max(0, min(5, deadline - time.monotonic())))
         raise TimeoutError("Order Accuracy API not ready after 300s")

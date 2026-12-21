@@ -58,7 +58,8 @@ The following scripts emit `SWEEPING-START` and `SWEEPING-STOP` with the
 measurement timestamps. Use those timestamps, not the time the summary
 is printed. Wrappers must not inject a second pair around the entire iteration.
 
-- Order Accuracy dine-in: allow 300 s for API readiness, discard one real
+- Order Accuracy dine-in: retry API health checks on connection errors,
+  including resets, within the 300 s readiness limit. Discard one real
   validation and wait `--init_duration` before the first measured batch.
   Repeat full batches at the requested concurrency to reach `--min_requests`.
   All requests must succeed. TPS uses elapsed time across the batches.

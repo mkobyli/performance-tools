@@ -9,6 +9,31 @@ from unittest.mock import AsyncMock, patch
 import stream_density_oa_dine_in as oa
 
 
+class DineInReadinessTest(unittest.TestCase):
+    def setUp(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.bench = oa.DineInStreamDensity("compose.yaml", root)
+        self.urlopen = self.enterContext(patch("urllib.request.urlopen"))
+        self.clock = self.enterContext(patch.object(oa.time, "monotonic"))
+        self.sleep = self.enterContext(patch.object(oa.time, "sleep"))
+
+    def test_connection_reset_then_ready(self):
+        self.clock.side_effect = [0, 0, 1, 6]
+        response = self.urlopen.return_value
+        response.__enter__.return_value.status = 200
+        self.urlopen.side_effect = [ConnectionResetError(104, "Connection reset by peer"), response]
+        self.bench._wait_for_ready()
+        self.sleep.assert_called_once_with(5)
+
+    def test_connection_resets_do_not_extend_deadline(self):
+        self.clock.side_effect = [0, 294, 294, 299, 299, 300]
+        self.urlopen.side_effect = ConnectionResetError()
+        with self.assertRaisesRegex(TimeoutError, "API not ready after 300s"):
+            self.bench._wait_for_ready()
+        self.assertEqual(self.urlopen.call_count, 2)
+        self.sleep.assert_called_with(1)
+
+
 class DineInWindowTest(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
