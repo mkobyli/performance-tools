@@ -11,6 +11,20 @@ import swlp_stream_density as sad
 
 
 class SADWindowTest(unittest.TestCase):
+    def test_scaled_cameras_avoid_profiled_service_and_keep_rtsp_paths(self):
+        base = {"camera_name": "aisle", "video_file": "sample.mp4"}
+        with tempfile.TemporaryDirectory() as root, patch.object(sad, "_read_base_config", return_value=base):
+            docker = Path(root, "docker")
+            docker.mkdir()
+            for scenes in (2, 3, 1):
+                with self.subTest(scenes=scenes):
+                    sad._generate_cameras_override(root, scenes)
+                    override = (docker / "docker-compose.cameras.yaml").read_text()
+                    self.assertNotIn("\n  lp-cams-2:", override)
+                    self.assertEqual(override.count("rtsp://"), scenes - 1)
+                    for i in range(2, scenes + 1):
+                        self.assertIn(f'rtsp://mediaserver:8554/aisle-{i}"', override)
+
     def test_only_complete_unambiguous_scene_pairs_in_window(self):
         start = datetime(2026, 1, 1, tzinfo=timezone.utc)
         end = start + timedelta(seconds=40)

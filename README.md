@@ -63,7 +63,10 @@ is printed. Wrappers must not inject a second pair around the entire iteration.
   validation and wait `--init_duration` before the first measured batch.
   Repeat full batches at the requested concurrency to reach `--min_requests`.
   All requests must succeed. TPS uses elapsed time across the batches.
-- SAD (`swlp_stream_density.py`): wait up to 300 s for BA round trips from
+- SAD (`swlp_stream_density.py`): additional RTSP publishers use distinct
+  `sad-lp-cams-N` service names so the second stream does not inherit SWLP's
+  disabled `camera2` profile. RTSP paths are unchanged.
+  Wait up to 300 s for BA round trips from
   all scenes, then warm up for `--init_duration`. Measure for
   `--stabilise_duration`. Require at least one complete Scene Understanding
   Service VLM pair and three BA round trips overall in the same window,

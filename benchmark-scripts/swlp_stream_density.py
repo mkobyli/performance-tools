@@ -12,9 +12,9 @@ Scaling is achieved by:
   1. Updating ``stream_density`` in ``zone_config.json``
   2. Re-running ``init.sh`` to regenerate ``.env`` + DLStreamer pipeline config
   3. Generating ``docker-compose.cameras.yaml`` with additional RTSP camera
-     streams (``lp-cams-N``) for each new camera
+     streams (``sad-lp-cams-N``) for each new camera
   4. Restarting ``scene-import`` (imports cloned scenes into SceneScape),
-     ``lp-cams-*``, ``lp-video`` (DLStreamer), and ``scene-understanding-service``
+     ``sad-lp-cams-*``, ``lp-video`` (DLStreamer), and ``scene-understanding-service``
   5. SceneScape core services (web, controller, broker, etc.), ovms-vlm,
      behavioral-analysis, seaweedfs, and alert-service stay running
 
@@ -368,8 +368,8 @@ def _generate_cameras_override(app_dir: str, num_scenes: int) -> None:
     Generate ``docker-compose.cameras.yaml`` that adds real RTSP camera
     streams for each additional camera beyond the base one.
 
-    For N scenes, we create lp-cams-2 through lp-cams-N services, each
-    streaming the same video on a unique RTSP path.
+    Use distinct service names so Compose does not inherit the disabled
+    camera2 profile from SWLP's lp-cams-2 service.
     """
     override_path = Path(app_dir) / "docker" / "docker-compose.cameras.yaml"
     base = _read_base_config(app_dir)
@@ -384,7 +384,7 @@ def _generate_cameras_override(app_dir: str, num_scenes: int) -> None:
         # Additional RTSP camera streams (camera 2..N)
         for i in range(2, num_scenes + 1):
             cam_name = f"{base_camera}-{i}"
-            svc_name = f"lp-cams-{i}"
+            svc_name = f"sad-lp-cams-{i}"
             f.write(f"  {svc_name}:\n")
             f.write(f"    image: linuxserver/ffmpeg:version-8.0-cli\n")
             f.write(f'    command: "-nostdin -re -stream_loop -1 '
@@ -833,7 +833,7 @@ class SADStreamDensity:
     latency exceeds *target_latency_ms*.
 
     What gets scaled at each iteration:
-      - RTSP camera streams  (lp-cams-N)  → real video feed
+      - RTSP camera streams  (sad-lp-cams-N)  → real video feed
       - DLStreamer pipelines (lp-video)    → inference per camera
       - SceneScape scenes    (scene-import) → scene clones in SceneScape DB
       - scene-understanding-service subscriptions  → MQTT topics for each scene
