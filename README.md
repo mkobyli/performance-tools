@@ -65,12 +65,20 @@ is printed. Wrappers must not inject a second pair around the entire iteration.
   All requests must succeed. TPS uses elapsed time across the batches.
 - SAD (`swlp_stream_density.py`): wait up to 300 s for BA round trips from
   all scenes, then warm up for `--init_duration`. Measure for
-  `--stabilise_duration`. Require a complete Scene Understanding Service VLM
-  latency pair, at least three BA round trips overall and coverage of every
-  ready scene. BA queue latency is diagnostic only. Retry incomplete windows
+  `--stabilise_duration`. Require at least one complete Scene Understanding
+  Service VLM pair and three BA round trips overall in the same window,
+  with BA coverage of every ready scene. Count VLM pairs separately from
+  BA throughput. Use one active application file, never archived files.
+  Pair before filtering to `[start, end)`; skip ambiguous overlapping groups
+  without dropping independent pairs. Latency uses the last 20 complete pairs
+  per stream. One or two pairs trigger a warning, not a failed measurement.
+  BA queue latency is diagnostic only. Retry incomplete windows
   at the same density (three attempts at most, subject to `--max_iterations`).
   A complete single-scene window establishes the throughput baseline in
   samples per second. Expected counts are rounded to whole samples.
+  If subsequent scenes time out during readiness or exhaust incomplete-window
+  retries, `sad_incomplete_*.json` preserves the diagnostic baseline only.
+  The run still fails without a final density KPI.
 - POI (`steady_state`, `all_cameras`): wait for a fresh alert from each
   scaled camera under one deadline, stabilise, then collect for
   `--measure_duration`. Exclude completions during subsequent report collection.

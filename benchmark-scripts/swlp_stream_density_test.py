@@ -43,16 +43,130 @@ class SADWindowTest(unittest.TestCase):
             stats = sad._collect_latency_from_files(
                 root, datetime.fromtimestamp(1, timezone.utc), datetime.fromtimestamp(2, timezone.utc))
         self.assertEqual(sad._extract_latency_value(stats, "max"), 300)
+        self.assertEqual(stats["vlm_pair_count"], 1)
+
+    def test_mtl_overlap_cannot_create_a_145_ms_pair(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root, "vlm_application_metrics_test.txt")
+            log.write_text("".join(
+                f"application=Scene-Understanding-Service id=suspcious-activity event={event} timestamp_ms={ts}\n"
+                for a, b in [(1797858588595, 1797858598811), (1797858598666, 1797858609937),
+                             (1797858620829, 1797858630687)]
+                for event, ts in [("start", a), ("end", b)]))
+            start = datetime.fromisoformat("2026-12-21T14:09:55.096334+01:00")
+            stats = sad._collect_latency_from_files(root, start, start + timedelta(seconds=40))
+            self.assertEqual(stats["vlm_pair_count"], 1)
+            self.assertEqual(sad._extract_latency_value(stats, "max"), 9858)
+
+    def test_overlap_excludes_both_candidates_not_independent_pairs(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root, "vlm_application_metrics_test.txt")
+            log.write_text("".join(
+                f"application=Scene-Understanding-Service id=suspicious-activity event={event} timestamp_ms={ts}\n"
+                for event, ts in [("start", 1000), ("end", 1500), ("start", 1300), ("end", 2000),
+                                  ("start", 2100), ("start", 2200), ("end", 2300), ("end", 2400),
+                                  ("start", 2500), ("end", 2700)]))
+            start = datetime.fromtimestamp(1, timezone.utc)
+            stats = sad._collect_latency_from_files(root, start, start + timedelta(seconds=40))
+            self.assertEqual(stats["vlm_pair_count"], 1)
+            self.assertEqual(sad._extract_latency_value(stats, "max"), 200)
+
+    def test_only_active_file_counts_and_count_is_not_latency(self):
+        with tempfile.TemporaryDirectory() as root:
+            scene = Path(root, "swlp")
+            archive = scene / "archived_previous"
+            archive.mkdir(parents=True)
+            log = scene / "vlm_application_metrics_test.txt"
+            log.write_text("".join(
+                f"application=Scene-Understanding-Service id=suspicious-activity event={event} timestamp_ms={ts}\n"
+                for a in (1000, 1100, 1200)
+                for event, ts in [("start", a), ("end", a + 2)]))
+            start = datetime.fromtimestamp(1, timezone.utc)
+            end = start + timedelta(seconds=40)
+            stats = sad._collect_latency_from_files(root, start, end)
+            self.assertEqual(stats["vlm_pair_count"], 3)
+            for metric in ("max", "avg"):
+                self.assertEqual(sad._extract_latency_value(stats, metric), 2)
+            log.rename(archive / log.name)
+            self.assertEqual(sad._extract_latency_value(
+                sad._collect_latency_from_files(root, start, end), "max"), 0)
 
     def test_queue_latency_cannot_replace_missing_vlm(self):
         for metric in ("max", "avg"):
             stats = {"e2e_latency_max_ms": 2336, "e2e_latency_avg_ms": 1867}
             self.assertEqual(sad._extract_latency_value(stats, metric), 0)
 
+    def test_no_vlm_retries_without_scaling(self):
+        with tempfile.TemporaryDirectory() as root:
+            bench = sad.SADStreamDensity(root, 10000, "max", 1, 60, 40, root, 5)
+            with patch.object(sad, "_docker_compose"), patch.object(sad, "_clean_metrics"), \
+                    patch.object(sad, "_wait_for_ovms_ready", return_value=True), \
+                    patch.object(sad, "_scale_pipeline_services") as scale, \
+                    patch.object(sad, "_wait_for_scenes", return_value={"A"}), \
+                    patch.object(sad, "_collect_latency_from_docker_logs",
+                                 return_value=({"e2e_latency_count": 4}, {"A": 4})), \
+                    patch.object(sad, "_collect_latency_from_files",
+                                 return_value={"vlm_pair_count": 0}), \
+                    patch.object(bench, "_memory_safe", return_value=True), \
+                    patch.object(sad.time, "sleep"), patch.object(sad.psutil, "cpu_percent", return_value=0):
+                with self.assertRaisesRegex(RuntimeError, "SAD inconclusive"):
+                    bench.run()
+            self.assertEqual([call.args[1] for call in scale.call_args_list], [1, 1, 1])
+
+    def test_wcl_above_target_preserves_two_in_window_pairs_and_stops(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root, "vlm_application_metrics_test.txt")
+            log.write_text("".join(
+                f"application=Scene-Understanding-Service id=suspcious-activity event={event} timestamp_ms={ts}\n"
+                for a, b in [(1796909571802, 1796909582899), (1796909602935, 1796909613732),
+                             (1796909620702, 1796909632363), (1796909632704, 1796909644027)]
+                for event, ts in [("start", a), ("end", b)]))
+            start = datetime.fromisoformat("2026-12-10T14:33:39.967+01:00")
+            bench = sad.SADStreamDensity(root, 10000, "max", 1, 60, 40, root, 5)
+            with patch.object(sad, "_docker_compose"), patch.object(sad, "_clean_metrics"), \
+                    patch.object(sad, "_wait_for_ovms_ready", return_value=True), \
+                    patch.object(sad, "_scale_pipeline_services") as scale, \
+                    patch.object(sad, "_wait_for_scenes", return_value={"A"}), \
+                    patch.object(sad, "_collect_latency_from_docker_logs",
+                                 return_value=({"e2e_latency_count": 8}, {"A": 8})), \
+                    patch.object(bench, "_memory_safe", return_value=True), \
+                    patch.object(sad.time, "sleep"), patch.object(sad.psutil, "cpu_percent", return_value=0), \
+                    patch.object(sad, "datetime", wraps=datetime) as clock:
+                clock.now.side_effect = [start, start + timedelta(seconds=40), start, start]
+                result = bench.run()
+            self.assertEqual(scale.call_count, 1)
+            self.assertFalse(result.met_target)
+            self.assertEqual(result.max_scenes, 0)
+            self.assertEqual(result.iterations[0].latency_ms, 11492)
+            self.assertEqual(result.iterations[0].latency_details["vlm_pair_count"], 2)
+            self.assertEqual(result.iterations[0].actual_samples, 8)
+
+    def test_second_scene_timeout_keeps_diagnostic_baseline_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            bench = sad.SADStreamDensity(root, 10000, "max", 1, 60, 40, root, 5)
+            with patch.object(sad, "_docker_compose"), patch.object(sad, "_clean_metrics"), \
+                    patch.object(sad, "_wait_for_ovms_ready", return_value=True), \
+                    patch.object(sad, "_scale_pipeline_services"), \
+                    patch.object(sad, "_wait_for_scenes", side_effect=[{"A"}, TimeoutError("1/2")]), \
+                    patch.object(sad, "_collect_latency_from_docker_logs",
+                                 return_value=({"e2e_latency_count": 4}, {"A": 4})), \
+                    patch.object(sad, "_collect_latency_from_files",
+                                 return_value={"vlm_SAD_avg_ms": 7529, "vlm_pair_count": 1}), \
+                    patch.object(bench, "_memory_safe", return_value=True), \
+                    patch.object(sad.time, "sleep"), patch.object(sad.psutil, "cpu_percent", return_value=0):
+                with self.assertRaisesRegex(TimeoutError, "1/2"):
+                    bench.run()
+            diagnostic, = Path(root).glob("sad_incomplete_*.json")
+            data = json.loads(diagnostic.read_text())
+            self.assertEqual(data["status"], "inconclusive")
+            self.assertEqual(data["attempted_scenes"], 2)
+            self.assertEqual(data["baseline"]["latency_ms"], 7529)
+            self.assertFalse(list(Path(root).glob("swlp_stream_density_*.json")))
+
     def test_short_baseline_and_silent_scene_retry_before_scaling(self):
         with tempfile.TemporaryDirectory() as root:
             bench = sad.SADStreamDensity(root, 10000, "max", 1, 60, 40, root, 5)
-            counts = [{"A": 5}, {"A": 1}, {"A": 10}, {"A": 25}, {"A": 4, "B": 4}]
+            counts = [{"A": 5}, {"A": 2}, {"A": 3}, {"A": 25}, {"A": 1, "B": 2}]
             windows = [({"e2e_latency_count": sum(c.values()), "e2e_latency_max_ms": 500}, c)
                        for c in counts]
             start = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -63,7 +177,8 @@ class SADWindowTest(unittest.TestCase):
                         {"A"}, {"A"}, {"A"}, {"A", "B"}, {"A", "B"}]), \
                     patch.object(sad, "_collect_latency_from_docker_logs", side_effect=windows), \
                     patch.object(sad, "_collect_latency_from_files",
-                                 side_effect=[{}] + [{"vlm_SAD_avg_ms": 5408}] * 4), \
+                                 side_effect=[{"vlm_SAD_avg_ms": 5408, "vlm_pair_count": n}
+                                              for n in (0, 1, 1, 1, 1)]), \
                     patch.object(bench, "_memory_safe", return_value=True), \
                     patch.object(sad.time, "sleep"), patch.object(sad.psutil, "cpu_percent", return_value=0), \
                     patch.object(sad, "datetime", wraps=datetime) as clock:
@@ -72,5 +187,5 @@ class SADWindowTest(unittest.TestCase):
                 result = bench.run()
             self.assertEqual([call.args[1] for call in scale.call_args_list], [1, 1, 1, 2, 2])
             self.assertEqual(result.max_scenes, 1)
-            self.assertEqual(result.iterations[-1].expected_samples, 25)
-            self.assertAlmostEqual(result.iterations[-1].throughput_ratio, 8 / 25)
+            self.assertEqual(result.iterations[-1].expected_samples, 8)
+            self.assertAlmostEqual(result.iterations[-1].throughput_ratio, 3 / 8)

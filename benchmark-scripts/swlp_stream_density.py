@@ -49,16 +49,13 @@ import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import mean, median
 from typing import Dict, List, Optional
 
 import psutil
-
-# Import the latency extractor from the sibling module
-from consolidate_multiple_run_of_metrics import get_vlm_application_latency_stream_density
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -709,24 +706,57 @@ def _wait_for_scenes(num_scenes, timeout=300):
 
 
 def _collect_latency_from_files(results_dir: str, start: datetime, end: datetime) -> Dict[str, float]:
-    """
-    Use ``get_vlm_application_latency_stream_density`` to extract latency
-    from the most recent vlm_application_metrics file, using only the
-    last 20 completed start/end pairs to reflect current-iteration
-    performance.
-    """
-    all_stats: Dict[str, float] = {}
-    scene_dir = os.path.join(results_dir, "swlp")
-    stats = get_vlm_application_latency_stream_density(
-        scene_dir if os.path.isdir(scene_dir) else results_dir,
-        last_n_pairs=20, since_ms=int(start.timestamp() * 1000),
-        until_ms=int(end.timestamp() * 1000))
-    for app_id, avg_ms in stats.items():
-        # The deployed scene service spells the stream ID "suspcious-activity".
-        if app_id in ("Scene-Understanding-Service_suspcious-activity",
-                      "Scene-Understanding-Service_suspicious-activity"):
-            all_stats[f"vlm_{app_id}_avg_ms"] = avg_ms
-    return all_stats
+    """Exclude overlapping event groups before applying the measurement window."""
+    scene_dir = Path(results_dir) / "swlp"
+    directory = scene_dir if scene_dir.is_dir() else Path(results_dir)
+    files = list(directory.glob("vlm_application_metrics*.txt"))
+    if len(files) != 1:
+        logger.warning("Expected one active SAD application metrics file, found %d", len(files))
+        return {"vlm_pair_count": 0}
+
+    since, until = int(start.timestamp() * 1000), int(end.timestamp() * 1000)
+    events = defaultdict(list)
+    with files[0].open() as log:
+        for line_number, line in enumerate(log, 1):
+            fields = dict(re.findall(r"\b(\w+)=(\S+)", line))
+            stream = fields.get("id")
+            event = fields.get("event")
+            if (fields.get("application") != "Scene-Understanding-Service"
+                    or stream not in ("suspcious-activity", "suspicious-activity")
+                    or event not in ("start", "end")):
+                continue
+            timestamp = fields.get("timestamp_ms", "")
+            if not timestamp.isdecimal():
+                logger.warning("Invalid SAD timestamp at %s:%d", files[0].name, line_number)
+                return {"vlm_pair_count": 0}
+            events[stream].append((int(timestamp), line_number, event))
+
+    durations = defaultdict(list)
+    for stream, records in events.items():
+        # Starts are backdated to last_frame_ts. A warmup request can overlap
+        # the window; without request IDs neither end can be assigned safely.
+        depth = 0
+        for ts, line_number, event in sorted(records):
+            if event == "start":
+                if depth == 0:
+                    begin, start_line = ts, line_number
+                    ambiguous = False
+                elif depth == 1:
+                    ambiguous = True
+                    logger.warning("Skipping overlapping SAD events at %s:%d", files[0].name, line_number)
+                depth += 1
+                continue
+            if not depth:
+                logger.warning("Unmatched SAD end at %s:%d", files[0].name, line_number)
+                continue
+            depth -= 1
+            if not depth and not ambiguous and start_line < line_number and since <= begin < ts < until:
+                durations[stream].append(ts - begin)
+
+    stats = {f"vlm_Scene-Understanding-Service_{stream}_avg_ms": mean(values[-20:])
+             for stream, values in durations.items()}
+    stats["vlm_pair_count"] = sum(map(len, durations.values()))
+    return stats
 
 
 def _extract_latency_value(stats: Dict[str, float], metric: str) -> float:
@@ -737,7 +767,8 @@ def _extract_latency_value(stats: Dict[str, float], metric: str) -> float:
     """
     # Primary: vlm_application_metrics file values
     vlm_values = [v for k, v in stats.items()
-                  if k.startswith("vlm_") and isinstance(v, (int, float)) and v > 0]
+                  if k.startswith("vlm_") and k.endswith("_avg_ms")
+                  and isinstance(v, (int, float)) and v > 0]
     if vlm_values:
         if metric == "max":
             return max(vlm_values)
@@ -845,8 +876,9 @@ class SADStreamDensity:
         self.single_run = single_run
         self.single_run_scenes = single_run_scenes
         self.min_throughput_ratio = min_throughput_ratio
-        # Minimum BA round trips in addition to a valid SAD VLM measurement.
-        self.min_vlm_samples = 3
+        self.min_ba_samples = 3
+        # WSF's baseline-miss hook uses this legacy name for the BA count.
+        self.min_vlm_samples = self.min_ba_samples
         os.makedirs(self.results_dir, exist_ok=True)
 
     # ---- public API -------------------------------------------------------
@@ -887,7 +919,11 @@ class SADStreamDensity:
 
             # Scale to desired scene count (real pipeline scaling)
             _scale_pipeline_services(self.app_dir, num_scenes)
-            ready_scenes = _wait_for_scenes(num_scenes)
+            try:
+                ready_scenes = _wait_for_scenes(num_scenes)
+            except TimeoutError:
+                self._save_incomplete_baseline(result, num_scenes)
+                raise
             time.sleep(self.init_duration)
             logger.info("Collecting data for %ds …", self.stabilise_duration)
             start = datetime.now(timezone.utc)
@@ -902,7 +938,9 @@ class SADStreamDensity:
 
             # Throughput: compare actual samples to expected
             actual_samples = int(stats.get("e2e_latency_count", 0))
-            complete = (latency > 0 and actual_samples >= self.min_vlm_samples
+            vlm_pairs = stats["vlm_pair_count"]
+            complete = (latency > 0 and vlm_pairs >= 1
+                        and actual_samples >= self.min_ba_samples
                         and set(counts) == ready_scenes)
             if complete and num_scenes == 1:
                 baseline_rate = actual_samples / duration
@@ -930,15 +968,15 @@ class SADStreamDensity:
             print(f"SWEEPING-STOP: {end.astimezone().isoformat()}")
 
             # Insufficient data: retry the same scene count (don't advance).
-            # Requires both a non-zero latency reading AND enough e2e samples
-            # to be statistically meaningful; zero-sample readings are not trusted.
             if not complete:
                 print(f"  ⚠ INSUFFICIENT DATA (e2e_samples={actual_samples}, "
-                      f"min={self.min_vlm_samples}) – retrying same scene count")
+                      f"min_ba={self.min_ba_samples}, vlm_pairs={vlm_pairs}, "
+                      "min_vlm=1) – retrying same scene count")
                 incomplete_attempts += 1
                 logger.warning("Incomplete SAD window: VLM latency=%s, ready=%s measured=%s",
                                latency, ready_scenes, counts)
                 if iteration == max_iter or incomplete_attempts >= 3:
+                    self._save_incomplete_baseline(result, num_scenes)
                     raise RuntimeError("SAD inconclusive: no complete measurement before retry limit")
                 continue
             incomplete_attempts = 0
@@ -987,6 +1025,16 @@ class SADStreamDensity:
 
     # ---- output -----------------------------------------------------------
 
+    def _save_incomplete_baseline(self, result: StreamDensityResult, scenes: int) -> None:
+        if not result.iterations or result.iterations[0].num_scenes != 1:
+            return
+        path = Path(self.results_dir) / f"sad_incomplete_{time.time_ns()}.json"
+        with path.open("x") as output:
+            json.dump({"status": "inconclusive", "attempted_scenes": scenes,
+                       "target_latency_ms": result.target_latency_ms,
+                       "baseline": asdict(result.iterations[0])}, output, indent=2)
+        logger.warning("Incomplete SAD scaling; diagnostic baseline only: %s", path)
+
     def _print_header(self) -> None:
         print("=" * 70)
         print("SAD Stream Density – Scene-Based Latency Scaling")
@@ -1002,6 +1050,10 @@ class SADStreamDensity:
 
     def _print_iteration(self, it: IterationResult) -> None:
         print(f"\n  Scenes:   {it.num_scenes}")
+        pairs = it.latency_details["vlm_pair_count"]
+        print(f"  Latency Source: {'VLM application metrics' if pairs else 'unavailable'}")
+        if 0 < pairs < 3:
+            logger.warning("Limited SAD latency evidence: %d complete VLM pair(s)", pairs)
         print(f"  Latency:  {it.latency_ms:.0f}ms")
         print(f"  Throughput: {it.actual_samples}/{it.expected_samples} samples "
               f"({it.throughput_ratio:.0%}, {it.samples_per_scene:.1f}/scene)")
@@ -1044,6 +1096,7 @@ class SADStreamDensity:
                 {
                     "num_scenes": it.num_scenes,
                     "latency_ms": round(it.latency_ms, 2),
+                    "latency_source": "VLM application metrics",
                     "passed": it.passed,
                     "memory_percent": round(it.memory_percent, 1),
                     "cpu_percent": round(it.cpu_percent, 1),
