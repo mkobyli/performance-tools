@@ -82,6 +82,21 @@ is printed. Wrappers must not inject a second pair around the entire iteration.
 - POI (`steady_state`, `all_cameras`): wait for a fresh alert from each
   scaled camera under one deadline, stabilise, then collect for
   `--measure_duration`. Exclude completions during subsequent report collection.
+  The default `strict` policy still requires samples for every previously
+  active camera, including cameras seen only during startup.
+  For experimental runs only, set `POI_CAMERA_02_POLICY=verify_frames` before
+  `make benchmark-stream-density` or pass `--camera_02_policy verify_frames`
+  to `poi_stream_density.py`. This requires `steady_state` and `all_cameras`.
+  Only an unscaled `Camera_02` may have no events. Both latency sources must
+  have no measured sample for it, and the alerts API must be available and
+  untruncated. The local `storewide-lp-broker-1` container must provide
+  `mosquitto_sub`. At least two distinct post-inference frames from
+  `scenescape/data/camera/Camera_02` must span the window with no capture or
+  receipt gap over five seconds, including the edges. This experimental
+  continuity check is not a throughput target or proof of matching accuracy.
+  See `camera_02_health` in `raw/iterNN/latency_samples.json`. A verified
+  no-event window does not contribute a zero latency. Real measurements
+  remain eligible for the worst-camera KPI.
 - Smart Kiosk V2V: keep the discarded warmup and report only measured turns.
   The markers use the same timestamps as the hardware measurement window.
 
