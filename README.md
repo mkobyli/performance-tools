@@ -89,7 +89,10 @@ is printed. Wrappers must not inject a second pair around the entire iteration.
   to `poi_stream_density.py`. This requires `steady_state` and `all_cameras`.
   Only an unscaled `Camera_02` may have no events. Both latency sources must
   have no measured sample for it, and the alerts API must be available and
-  untruncated. The local `storewide-lp-broker-1` container must provide
+  untruncated. For the final snapshot of each iteration, `verify_frames`
+  requests the backend maximum of 500 recent alerts, including startup.
+  A full response cannot prove absence of events. Startup polling and
+  `strict` mode still request 200. The local `storewide-lp-broker-1` container must provide
   `mosquitto_sub`. At least two distinct post-inference frames from
   `scenescape/data/camera/Camera_02` must span the window with no capture or
   receipt gap over five seconds, including the edges. This experimental

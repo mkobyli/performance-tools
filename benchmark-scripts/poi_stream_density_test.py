@@ -361,6 +361,28 @@ class RunStatusTest(unittest.TestCase):
                 it = self._experimental_run([_sample("Camera_01", 20000, 300)], **option)
                 self.assertEqual(it["status"], psd.STATUS_INVALID)
 
+    def test_final_snapshot_checks_the_requested_limit_before_exempting_camera(self):
+        bench = psd.StreamDensityBenchmark.__new__(psd.StreamDensityBenchmark)
+        since = psd.datetime(2026, 1, 1, tzinfo=psd.UTC)
+        steady = since.replace(second=10)
+        end = steady.replace(minute=2)
+        startup = {"timestamp": "2026-01-01T00:00:01Z",
+                   "dispatched_at": "2026-01-01T00:00:02Z", "camera_id": "Camera_01"}
+        for policy, count, limit, truncated in [
+            ("strict", 200, 200, True), ("verify_frames", 201, 500, False),
+            ("verify_frames", 500, 500, True),
+        ]:
+            with self.subTest(policy=policy, count=count):
+                bench.config = psd.BenchmarkConfig(camera_02_policy=policy)
+                with mock.patch.object(bench, "_read_vlm_metrics_files", return_value={}), \
+                        mock.patch.object(psd, "_fetch_alerts_api", return_value=[startup] * count) as fetch:
+                    raw = bench._collect_raw_metrics(since, steady, end)
+                fetch.assert_called_once_with(limit=limit)
+                self.assertEqual(raw["alerts"]["truncated"], truncated)
+                if policy == "verify_frames":
+                    raw["camera_02_health"] = {"verified": True}
+                    self.assertEqual(psd._verified_no_event(raw), not truncated)
+
     def test_monitor_counts_only_timestamped_camera_02_frames(self):
         with mock.patch.object(psd.subprocess, "Popen") as popen:
             proc = popen.return_value.__enter__.return_value

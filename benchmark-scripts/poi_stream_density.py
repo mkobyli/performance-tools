@@ -71,6 +71,7 @@ STATUS_INVALID = "INVALID"
 AGGREGATE_VLM_ID = "person-of-interest"
 ALERTS_API_URL = "http://localhost:8000/api/v1/alerts"
 ALERTS_API_LIMIT = 200
+ALERTS_API_MAX_LIMIT = 500  # POI backend caps GET /api/v1/alerts at 500.
 
 
 @dataclass
@@ -361,8 +362,10 @@ class StreamDensityBenchmark:
         raw_metrics['vlm'] = self._read_vlm_metrics_files(since_ms, steady_ms, end_ms)
         
         # Read alerts API (provided by POI)
-        alerts_payload = _fetch_alerts_api()
-        raw_metrics['alerts'] = _summarise_alerts(alerts_payload, since_ms, steady_ms, end_ms)
+        limit = (ALERTS_API_MAX_LIMIT if self.config.camera_02_policy == "verify_frames"
+                 else ALERTS_API_LIMIT)
+        alerts_payload = _fetch_alerts_api(limit=limit)
+        raw_metrics['alerts'] = _summarise_alerts(alerts_payload, since_ms, steady_ms, end_ms, limit=limit)
         raw_metrics['_alerts_payload'] = alerts_payload
         
         return raw_metrics
@@ -990,7 +993,7 @@ def _fetch_alerts_api(url: str = ALERTS_API_URL, limit: int = ALERTS_API_LIMIT) 
 
 def _summarise_alerts(
     alerts: Optional[list], since_ms: int, steady_ms: Optional[int],
-    end_ms: Optional[int] = None,
+    end_ms: Optional[int] = None, *, limit: int = ALERTS_API_LIMIT,
 ) -> Dict[str, Any]:
     """Alert counts and latency samples (dispatched_at - frame timestamp).
 
@@ -1039,7 +1042,7 @@ def _summarise_alerts(
         "available": True,
         "total_alerts": len(result["samples"]),
         "alerts_by_camera": by_camera,
-        "truncated": len(alerts) >= ALERTS_API_LIMIT,
+        "truncated": len(alerts) >= limit,
     })
     return result
 
