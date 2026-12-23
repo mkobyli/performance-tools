@@ -97,7 +97,10 @@ is printed. Wrappers must not inject a second pair around the entire iteration.
   `scenescape/data/camera/Camera_02` must span the window with no capture or
   receipt gap over five seconds, including the edges. This experimental
   continuity check is not a throughput target or proof of matching accuracy.
-  See `camera_02_health` in `raw/iterNN/latency_samples.json`. A verified
+  In `raw/iterNN/latency_samples.json`, `camera_02_health` reports the largest
+  capture and receipt gaps separately (`capture_gap_ms`, `receipt_gap_ms`).
+  The corresponding `*_gap_at` fields identify the first maximum as `leading`,
+  `internal`, `trailing`, or `empty` if no frame was accepted. A verified
   no-event window does not contribute a zero latency. Real measurements
   remain eligible for the worst-camera KPI.
 - Smart Kiosk V2V: keep the discarded warmup and report only measured turns.

@@ -400,6 +400,16 @@ class RunStatusTest(unittest.TestCase):
         self.assertEqual(it["latency_ms"], 4500)
         self.assertEqual(self._experimental_run([aux])["status"], psd.STATUS_INVALID)
 
+    def test_frame_coverage_distinguishes_delivery_delay_and_window_edges(self):
+        health = psd._frame_coverage([(1000, 1100), (5000, 6726), (9000, 9100)], 0, 10000)
+        self.assertFalse(health["verified"])
+        self.assertEqual((health["receipt_gap_ms"], health["receipt_gap_at"]), (5626, "internal"))
+        self.assertEqual(health["capture_gap_ms"], 4000)
+        health = psd._frame_coverage([(4000, 5000), (5000, 6000)], 0, 10000)
+        self.assertTrue(health["verified"])
+        self.assertEqual((health["capture_gap_ms"], health["capture_gap_at"]), (5000, "trailing"))
+        self.assertEqual((health["receipt_gap_ms"], health["receipt_gap_at"]), (5000, "leading"))
+
     def test_frame_coverage_rejects_gaps_stale_replay_and_late_arrivals(self):
         frames = [(1000, 1200), (5000, 5200), (9000, 9200)]
         self.assertTrue(psd._frame_coverage(frames, 0, 10000)["verified"])

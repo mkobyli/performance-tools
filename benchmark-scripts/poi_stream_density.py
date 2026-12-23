@@ -1094,16 +1094,31 @@ def _camera_02_frames(duration: int) -> List[tuple]:
 
 def _frame_coverage(frames: List[tuple], start: int, end: int) -> Dict[str, Any]:
     last = last_received = start
-    count = max_gap = 0
+    count = 0
+    capture_gap = receipt_gap = 0
+    capture_at = receipt_at = "empty"
     for captured, received in frames:
         if not start <= captured <= received < end or (count and captured <= last):
             continue
-        max_gap = max(max_gap, captured - last, received - last_received)
+        if captured - last > capture_gap:
+            capture_gap = captured - last
+            capture_at = "internal" if count else "leading"
+        if received - last_received > receipt_gap:
+            receipt_gap = received - last_received
+            receipt_at = "internal" if count else "leading"
         count += 1
         last = captured
         last_received = received
-    max_gap = max(max_gap, end - last)
-    return {"frames": count, "max_gap_ms": max_gap, "verified": count >= 2 and max_gap <= 5000}
+    if end - last > capture_gap:
+        capture_gap = end - last
+        capture_at = "trailing" if count else "empty"
+    if end - last_received > receipt_gap:
+        receipt_gap = end - last_received
+        receipt_at = "trailing" if count else "empty"
+    max_gap = max(capture_gap, receipt_gap)
+    return {"frames": count, "max_gap_ms": max_gap, "verified": count >= 2 and max_gap <= 5000,
+            "capture_gap_ms": capture_gap, "capture_gap_at": capture_at,
+            "receipt_gap_ms": receipt_gap, "receipt_gap_at": receipt_at}
 
 
 def _verified_no_event(raw: Dict[str, Any]) -> bool:
