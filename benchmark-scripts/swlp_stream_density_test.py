@@ -3,14 +3,78 @@
 import json
 import tempfile
 import unittest
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
+
+import yaml
 
 import swlp_stream_density as sad
 
 
 class SADWindowTest(unittest.TestCase):
+    def test_failed_scene_import_stops_before_reload(self):
+        with ExitStack() as stack:
+            for helper in ("_set_stream_density", "_generate_cameras_override", "_reinit_env",
+                           "_generate_dlstreamer_config", "_docker_compose", "_wait_for_web_healthy",
+                           "_run_cmd", "_delete_cloned_scenes"):
+                stack.enter_context(patch.object(sad, helper))
+            stack.enter_context(patch.object(sad, "_read_base_config", return_value={"scene_name": "shop"}))
+            run = stack.enter_context(patch.object(sad.subprocess, "run"))
+            run.side_effect = [
+                sad.subprocess.CompletedProcess([], 0),
+                sad.subprocess.CompletedProcess([], 0),
+                sad.subprocess.CompletedProcess([], 0, stdout="importer-id\n"),
+                sad.subprocess.CompletedProcess([], 0, stdout="1\n"),
+            ]
+            with self.assertRaisesRegex(RuntimeError, "Scene import failed: 1"):
+                sad._scale_pipeline_services("/test", 2)
+            self.assertEqual(run.call_args.args[0], ["docker", "wait", "importer-id"])
+
+    def test_scaled_subscriptions_follow_selected_scenario_and_reset(self):
+        with tempfile.TemporaryDirectory() as root:
+            docker = Path(root, "docker")
+            docker.mkdir()
+            zone = Path(root, "zone_config.json")
+            zone.write_text(json.dumps({"scene_name": "Blue Shop",
+                                        "cameras": [{"name": "aisle", "video": "a.mp4"}]}))
+            source = zone.with_name("scene-config.yaml")
+            scene = {"scene_name": "Blue Shop", "cameras": ["aisle"], "zones": {"A": "CHECKOUT"},
+                     "scene_zip": "shop.zip", "sample_video_urls": {"aisle": "file:///a.mp4"}}
+            original = {"scenes": [scene], "mqtt": {"port": 1883}}
+            source.write_text(yaml.safe_dump(original))
+            with patch.dict(sad.os.environ, ZONE_CONFIG=str(zone)):
+                for n in (1, 2, 3, 2, 1):
+                    sad._generate_cameras_override(root, n)
+                    services = yaml.safe_load((docker / "docker-compose.cameras.yaml").read_text())["services"]
+                    sus = services["scene-understanding-service"]
+                    if n == 1:
+                        self.assertNotIn("volumes", sus)
+                        continue
+                    path, target, mode = sus["volumes"][0].split(":")
+                    self.assertEqual((target, mode), ("/app/configs/scene-config.yaml", "ro"))
+                    cfg = yaml.safe_load(Path(path).read_text())
+                    self.assertEqual(cfg["mqtt"], original["mqtt"])
+                    self.assertEqual(len(cfg["scenes"]), n)
+                    self.assertEqual(cfg["scenes"][0], scene)
+                    clone = cfg["scenes"][-1]
+                    self.assertEqual(clone["scene_name"], f"Blue Shop-{n}")
+                    self.assertEqual(clone["scene_zip"], f"blue-shop-{n}.zip")
+                    self.assertEqual(clone["cameras"], [f"aisle-{n}"])
+                    self.assertEqual(clone["sample_video_urls"], {f"aisle-{n}": "file:///a.mp4"})
+                    self.assertEqual(clone["zones"], scene["zones"])
+                sad._clean_cameras_override(root)
+                self.assertFalse((docker / "scene-config.density.yaml").exists())
+                self.assertEqual(yaml.safe_load(source.read_text()), original)
+
+    def test_mismatched_scene_fails_before_scaling(self):
+        with tempfile.TemporaryDirectory() as root:
+            zone = Path(root, "zone_config.json")
+            zone.with_name("scene-config.yaml").write_text("scenes: [{scene_name: other, cameras: [cam]}]")
+            with patch.dict(sad.os.environ, ZONE_CONFIG=str(zone)), self.assertRaises(ValueError):
+                sad._scaled_scene_config(root, {"scene_name": "shop", "camera_name": "cam"}, 2)
+
     def test_scaled_cameras_avoid_profiled_service_and_keep_rtsp_paths(self):
         base = {"camera_name": "aisle", "video_file": "sample.mp4"}
         with tempfile.TemporaryDirectory() as root, patch.object(sad, "_read_base_config", return_value=base):

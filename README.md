@@ -66,6 +66,10 @@ is printed. Wrappers must not inject a second pair around the entire iteration.
 - SAD (`swlp_stream_density.py`): additional RTSP publishers use distinct
   `sad-lp-cams-N` service names so the second stream does not inherit SWLP's
   disabled `camera2` profile. RTSP paths are unchanged.
+  For single-camera scenarios with an explicit `scenes` list, generate a
+  read-only Scene Understanding Service override for each scaled density.
+  The source YAML stays unchanged. Wait for successful import before
+  reloading the scene controller and region analytics for cloned scenes.
   Wait up to 300 s for BA round trips from
   all scenes, then warm up for `--init_duration`. Measure for
   `--stabilise_duration`. Require at least one complete Scene Understanding
