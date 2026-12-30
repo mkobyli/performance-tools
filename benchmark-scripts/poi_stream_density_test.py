@@ -235,7 +235,7 @@ class RunStatusTest(unittest.TestCase):
         results, directory, _ = self._run_with_output(raws, **config_overrides)
         return results, directory
 
-    def _run_with_output(self, raws, scaled=None, wait_for_cameras=None, memory_safe=None,
+    def _run_with_output(self, raws, scaled=None, wait_for_cameras=None, memory_percent=None,
                          clone_offset=0, **config_overrides):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -252,7 +252,6 @@ class RunStatusTest(unittest.TestCase):
         with mock.patch.multiple(
             bench,
             _get_new_component_name=lambda n: f"Camera_01-{n + clone_offset}" if n > 1 else None,
-            _memory_safe=memory_safe or (lambda: True),
             _reset_poi_state=lambda: None,
             _scale_poi=lambda n: scaled.append(n),
             _wait_for_alert_with_retry=lambda c, s: True,
@@ -261,6 +260,8 @@ class RunStatusTest(unittest.TestCase):
             _save_raw_evidence=lambda i, raw: None,
             _print_header=lambda: None,
         ), mock.patch.object(psd, "_save_alert_thumbnails"), \
+                mock.patch.object(psd.psutil, "virtual_memory", return_value=mock.Mock(percent=50),
+                                  side_effect=memory_percent), \
                 mock.patch.object(psd.psutil, "cpu_percent", return_value=1.0), \
                 mock.patch("builtins.print") as output:
             return bench.run(), tmp.name, output
@@ -332,9 +333,11 @@ class RunStatusTest(unittest.TestCase):
         self.assertIn("startup timeout", results["limit_reason"])
         self.assertTrue(results["recovery"]["confirmed"])
 
-    def test_memory_abort_after_pass_is_invalid(self):
+    def test_unconfirmed_memory_stop_after_pass_is_invalid(self):
         raw = {"vlm": _source([_sample("Camera_01", 1000, 300)]), "alerts": _alerts([])}
-        result, _ = self._run([raw], memory_safe=mock.Mock(side_effect=[True, False]))
+        usage = [mock.Mock(percent=p) for p in (50, 90.3, 90.3, 91, 91)]
+        missing = {"vlm": _source([]), "alerts": _alerts([])}
+        result, _ = self._run([raw, raw, missing], memory_percent=usage)
         self.assertEqual(result["status"], psd.STATUS_INVALID)
         self.assertIn("memory threshold", result["status_reason"])
 

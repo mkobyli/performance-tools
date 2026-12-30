@@ -74,6 +74,7 @@ class BenchmarkConfig:
 STATUS_PASS = "PASS"
 STATUS_FAIL = "FAIL"
 STATUS_INVALID = "INVALID"
+MEMORY_THRESHOLD_PERCENT = 90
 
 # unique_id the POI alert service uses for its all-camera VLM entries.
 AGGREGATE_VLM_ID = "person-of-interest"
@@ -86,7 +87,7 @@ class IterationMetrics:
     """Metrics for one iteration"""
     num_scenes: int
     attempt: int
-    recovery_phase: str  # sweep | retry | confirm
+    recovery_phase: str  # sweep | retry | confirm | memory_confirm
     new_component: Optional[str]
     status: str  # PASS | FAIL | INVALID
     status_reason: str
@@ -157,6 +158,7 @@ class StreamDensityBenchmark:
             "best_iteration": None,
             "performance_limit_established": False,
             "limit_reason": None,
+            "limiting_factor": None,
             "failed_density": None,
             "recovery": {
                 "attempted": False,
@@ -184,7 +186,7 @@ class StreamDensityBenchmark:
         confirmation_candidates: List[int] = []
         confirmation_passes = 0
         previous_missing = frozenset()
-        memory_aborted = False
+        memory_stop = None
         recovery_confirmed = False
         unresolved_invalid = False
         terminal_metrics = None
@@ -196,6 +198,25 @@ class StreamDensityBenchmark:
                 sweep_iterations += 1
             attempt += 1
             iteration = attempt
+            # The threshold blocks scaling, not observation of the running
+            # cameras. Never use it to resolve an incomplete measurement.
+            if phase != "memory_confirm":
+                usage = psutil.virtual_memory().percent
+                if usage > MEMORY_THRESHOLD_PERCENT:
+                    memory_stop = f"memory threshold exceeded before {num_scenes} scene(s)"
+                    results["memory_limit"] = {
+                        "percent": usage, "threshold_percent": MEMORY_THRESHOLD_PERCENT,
+                        "blocked_scenes": num_scenes,
+                    }
+                    logger.warning("%s (%.1f%%)", memory_stop, usage)
+                    if (phase != "sweep" or not steady_state or self.config.latency_scope != "all_cameras"
+                            or not terminal_metrics or not terminal_metrics.passed
+                            or terminal_metrics.num_scenes >= num_scenes):
+                        break
+                    print(f"Memory limit: {usage}% > {MEMORY_THRESHOLD_PERCENT}% before {num_scenes}")
+                    phase = "memory_confirm"
+                    num_scenes = terminal_metrics.num_scenes
+
             # Get new component name for this iteration
             new_component = self._get_new_component_name(num_scenes)
             
@@ -205,19 +226,11 @@ class StreamDensityBenchmark:
                 print(f"  New camera: {new_component}")
             print(f"{'='*70}")
             
-            # Check memory
-            if not self._memory_safe():
-                memory_aborted = True
-                logger.error("Memory threshold exceeded – stopping")
-                break
-            
             # Reset POI state
             self._reset_poi_state()
             iteration_start = datetime.now(UTC)
             
-            # Scale POI every iteration in stream-density mode.
-            # In single-run mode, skip if services are already healthy.
-            should_scale = True
+            should_scale = phase != "memory_confirm"
             if self.config.single_run and self._is_poi_healthy():
                 should_scale = False
                 logger.info("Services already healthy - skipping scale in single-run mode")
@@ -343,6 +356,18 @@ class StreamDensityBenchmark:
             print(f"SWEEPING-STOP: {measurement_end.astimezone().isoformat()}")
             results["iterations"].append(asdict(metrics))
             terminal_metrics = metrics
+
+            if phase == "memory_confirm":
+                if not metrics.passed:
+                    memory_stop = f"{memory_stop}; confirmation failed: {status_reason}"
+                    break
+                confirmation_passes += 1
+                if confirmation_passes == 2:
+                    best_metrics = metrics
+                    results["limiting_factor"] = "MEMORY"
+                    results["limit_reason"] = memory_stop
+                    break
+                continue
             
             # Track best iteration
             if metrics.passed and (
@@ -458,9 +483,9 @@ class StreamDensityBenchmark:
         if best_metrics:
             results["max_scenes"] = best_metrics.num_scenes
             results["best_iteration"] = asdict(best_metrics)
-        if memory_aborted:
+        if memory_stop and results["limiting_factor"] != "MEMORY":
             results["status"] = STATUS_INVALID
-            results["status_reason"] = f"memory threshold exceeded before {num_scenes} scene(s)"
+            results["status_reason"] = memory_stop
         elif recovery_confirmed:
             # A previously passing but now unconfirmed higher level is not the
             # recovered maximum.
@@ -493,6 +518,9 @@ class StreamDensityBenchmark:
         else:
             results["status_reason"] = "no iteration met the target"
         
+        if (results["status"] != STATUS_INVALID and terminal_metrics
+                and terminal_metrics.status == STATUS_FAIL):
+            results["limiting_factor"] = "LATENCY"
         self._export_results(results)
         self._print_summary(results)
         
@@ -823,18 +851,6 @@ class StreamDensityBenchmark:
         return result.returncode == 0
     
     # ========================================================================
-    # Decision Logic (in performance-tools)
-    # ========================================================================
-    
-    def _memory_safe(self) -> bool:
-        """DECISION: Is memory usage safe?"""
-        mem = psutil.virtual_memory()
-        if mem.percent > 90:
-            logger.warning("Memory at %.1f%% (threshold 90%%)", mem.percent)
-            return False
-        return True
-    
-    # ========================================================================
     # Output Methods
     # ========================================================================
     
@@ -877,6 +893,8 @@ class StreamDensityBenchmark:
               f"({self.config.latency_metric}, {self.config.latency_window}, "
               f"{self.config.latency_scope})")
         print(f"  Max Scenes:      {results['max_scenes']}")
+        if results["limiting_factor"]:
+            print(f"  Limiting Factor: {results['limiting_factor']}")
         print(f"  Met Target:      {'Yes' if results['met_target'] else 'No'}")
         print("=" * 70)
 

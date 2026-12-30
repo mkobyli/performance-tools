@@ -54,6 +54,15 @@ retry, or one final `Recovery: CONFIRMED` after successful step-down. Scaling
 depends on POI's `benchmark_scale.py`/SWLP path supporting both increases and
 decreases in `--num_scenes`.
 
+In a steady-state, all-camera sweep, memory usage above 90% blocks the
+next scale-up. POI keeps the running cameras and requires two fresh,
+consecutive passing windows at the last passing density, without scaling.
+The second window supplies the final metrics. JSON records the observed
+usage, threshold and blocked scene count in `memory_limit`. `limiting_factor`
+is `MEMORY` only after confirmation, `LATENCY` for a measured target miss,
+and null when no limit is established. A blocked baseline, interrupted retry
+or unsuccessful memory confirmation remains `INVALID`.
+
 ## Stream Density Comparison Report
 
 Combine saved stream-density runs into one offline HTML report with embedded
